@@ -1,0 +1,5 @@
+{
+  "name": "Stage: Planday Bulk Employee Importer V2.0",
+  "description": "A tool to bulk import employee details, HR data, wages, and assignments via the Planday Open API.",
+  "requestFramePermissions": []
+}

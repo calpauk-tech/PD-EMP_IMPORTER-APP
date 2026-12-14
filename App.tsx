@@ -105,6 +105,24 @@ const formatDateToYYYYMMDD = (date: string | Date | undefined | null): string =>
 
 const getTodayYYYYMMDD = () => formatDateToYYYYMMDD(new Date());
 
+const cloneRowValue = (val: any): any => {
+    if (val instanceof Date) return new Date(val.getTime());
+    if (Array.isArray(val)) return val.map(cloneRowValue);
+    if (val && typeof val === 'object') {
+        const cloned: Record<string, any> = {};
+        for (const k of Object.keys(val)) {
+            cloned[k] = cloneRowValue(val[k]);
+        }
+        return cloned;
+    }
+    return val;
+};
+
+const cloneRowArray = (rows: any[] | null): any[] | null => {
+    if (!rows) return null;
+    return rows.map(row => cloneRowValue(row));
+};
+
 const enhanceTemplateXlsx = async (xlsxData: ArrayBuffer): Promise<Blob> => {
     const zip = await JSZip.loadAsync(xlsxData);
     const sheetPath = 'xl/worksheets/sheet1.xml';
@@ -312,6 +330,30 @@ const parseDateWithFormat = (input: any, forceUS: boolean, yearCorrection?: numb
         const mStr = String(m).padStart(2, '0');
         const dStr = String(d).padStart(2, '0');
         return `${y}-${mStr}-${dStr}`;
+    }
+
+    // Handle ISO-8601 date-time strings (e.g. "2013-10-20T00:00:00.000Z" or "2013-10-20T22:00:00.000Z")
+    // before the generic fallback, since replacing '-' with '/' breaks ISO-8601 T-timestamps in JS Date()
+    const matchIsoDateTime = str.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?$/i);
+    if (matchIsoDateTime) {
+        const [, isoY, isoM, isoD, isoH, isoMin, isoSec] = matchIsoDateTime;
+        const mNum = parseInt(isoM, 10);
+        const dNum = parseInt(isoD, 10);
+        if (mNum >= 1 && mNum <= 12 && dNum >= 1 && dNum <= 31) {
+            // Exact midnight (e.g. T00:00:00Z or T00:00:00+02:00): preserve the explicit YYYY-MM-DD calendar date across timezones
+            if (isoH === '00' && isoMin === '00' && (!isoSec || isoSec === '00')) {
+                return `${isoY}-${isoM}-${isoD}`;
+            }
+            const isoDate = new Date(str);
+            if (!isNaN(isoDate.getTime())) {
+                const y = isoDate.getFullYear();
+                if (y > 1900 && y < 2100) {
+                    const m = String(isoDate.getMonth() + 1).padStart(2, '0');
+                    const d = String(isoDate.getDate()).padStart(2, '0');
+                    return `${y}-${m}-${d}`;
+                }
+            }
+        }
     }
 
     // Attempt standard JS Date parse as a fallback (handles formats like "Tue Aug 15 2000...")
@@ -4973,7 +5015,7 @@ const TableRow = React.memo(({
                 const rawVal = rowData[col] !== undefined && rowData[col] !== null ? rowData[col] : "";
                 let displayVal = String(rawVal);
                 
-                if (isDate && rawVal && originalIdx >= 0 && focusedCol !== col) {
+                if ((isDate || rawVal instanceof Date) && rawVal && originalIdx >= 0) {
                     const correctionKey = `${originalIdx}-${col}`;
                     const ambiguousMatch = ambiguousDates.find(a => a.id === correctionKey);
                     const correctedYear = ambiguousMatch ? ambiguousMatch.selectedCentury + ambiguousMatch.year2Digit : undefined;
@@ -5155,14 +5197,14 @@ const App: React.FC = () => {
     const recordChange = (newJson: any[] | null, newCols: Set<string>) => {
         setHistory(prev => {
             const nextState = {
-                rawFileJson: newJson ? JSON.parse(JSON.stringify(newJson)) : null,
+                rawFileJson: cloneRowArray(newJson),
                 explicitAddedCols: Array.from(newCols)
             };
             
             let baseHistory = prev.slice(0, historyIndex + 1);
             if (baseHistory.length === 0) {
                 baseHistory.push({
-                    rawFileJson: rawFileJson ? JSON.parse(JSON.stringify(rawFileJson)) : null,
+                    rawFileJson: cloneRowArray(rawFileJson),
                     explicitAddedCols: Array.from(explicitAddedCols)
                 });
             }
@@ -5195,7 +5237,7 @@ const App: React.FC = () => {
             const targetState = history[newIndex];
             setHistoryIndex(newIndex);
             
-            const newJson = targetState.rawFileJson ? JSON.parse(JSON.stringify(targetState.rawFileJson)) : null;
+            const newJson = cloneRowArray(targetState.rawFileJson);
             const newCols = new Set(targetState.explicitAddedCols);
             setRawFileJson(newJson);
             setExplicitAddedCols(newCols);
@@ -5210,7 +5252,7 @@ const App: React.FC = () => {
             const targetState = history[newIndex];
             setHistoryIndex(newIndex);
             
-            const newJson = targetState.rawFileJson ? JSON.parse(JSON.stringify(targetState.rawFileJson)) : null;
+            const newJson = cloneRowArray(targetState.rawFileJson);
             const newCols = new Set(targetState.explicitAddedCols);
             setRawFileJson(newJson);
             setExplicitAddedCols(newCols);
@@ -5578,10 +5620,7 @@ const App: React.FC = () => {
             
             // --- INSTRUCTION SHEET STRUCTURE (5 Columns) ---
             const instructionHeaders = ["Field Name", "Description", "Required", "Field Type", "Guidance"];
-            const importantNoteText = `ⓘ Row 2 in the "Employee Import" sheet is an example row — please overwrite or delete it before uploading your file.\n\nⓘ Minimum required fields for every new employee: First Name, Last Name, and at least 1 Department (plus any fields marked REQUIRED below).\n\nⓘ Email (Username) is optional. Leave Email blank to create a draft employee.\n\n☛ ADD a value: Follow the Field Type/Guidance\n\n☛ SKIP optional fields: Leave the cell blank`;
             const instructionRows: string[][] = [
-                ["IMPORTANT NOTES", importantNoteText, "", "", ""],
-                ["", "", "", "", ""], 
                 instructionHeaders,
                 ["First Name", "First Name", "REQUIRED", "Text", "Employee's first name (required for every new employee)."],
                 ["Last Name", "Last Name", "REQUIRED", "Text", "Employee's last name (required for every new employee)."]
@@ -5615,7 +5654,7 @@ const App: React.FC = () => {
             // 1. System HR fields
             if (selectedSections.system) {
                 if (selectedSystemFields.has('email')) {
-                    addCol("Email", "Email Address (Username)", "Text (Email)", false, "Optional. Used as Username in Planday and must be unique. Leave blank to create a draft employee.", "jane.doe@example.com");
+                    addCol("Email", "Email Address (Username)", "Text (Email)", false, "Optional. Used as Username in Planday and must be unique. Leave blank to create a draft employee.", "example1@fakeeemail.com");
                 }
                 if (selectedSystemFields.has('salaryIdentifier')) {
                     addCol("Salary Identifier (Payroll ID)", "Payroll ID", "Text", isReq('salaryIdentifier'), "Payroll / Salary Identifier", "1001");
@@ -5932,6 +5971,28 @@ const App: React.FC = () => {
                 border: thinBorder
             };
 
+            // Skill Alternating Colors
+            const skillHeaderStyle1 = {
+                fill: { fgColor: { rgb: "783F04" } },
+                font: { color: { rgb: "FFFFFF" }, bold: true },
+                border: thinBorder
+            };
+            const skillCellStyle1 = {
+                fill: { fgColor: { rgb: "F9CB9C" } },
+                font: { italic: true, color: { rgb: "475569" } },
+                border: thinBorder
+            };
+            const skillHeaderStyle2 = {
+                fill: { fgColor: { rgb: "B45F06" } },
+                font: { color: { rgb: "FFFFFF" }, bold: true },
+                border: thinBorder
+            };
+            const skillCellStyle2 = {
+                fill: { fgColor: { rgb: "FFEBB3" } },
+                font: { italic: true, color: { rgb: "475569" } },
+                border: thinBorder
+            };
+
             let deptCount = 0;
             let skillCount = 0;
             let groupCount = 0;
@@ -5954,11 +6015,12 @@ const App: React.FC = () => {
                  ) {
                      return { h: contrastHeaderStyle, b: contrastCellStyle };
                  } else if (baseName.startsWith("Skill - ")) {
-                     isAlternating = true;
                      skillCount++;
-                     if (skillCount % 2 === 0) useTeal = true;
+                     return skillCount % 2 === 1
+                         ? { h: skillHeaderStyle1, b: skillCellStyle1 }
+                         : { h: skillHeaderStyle2, b: skillCellStyle2 };
                  } else if (baseName === "Skills (split by comma or semicolon)") {
-                     return { h: contrastHeaderStyle, b: contrastCellStyle };
+                     return { h: skillHeaderStyle1, b: skillCellStyle1 };
                  } else if (
                      baseName === "All Employee groups (split by comma or semicolon)" ||
                      baseName === "All Employee Groups rates" ||
@@ -6030,18 +6092,15 @@ const App: React.FC = () => {
                 alignment: { wrapText: true, vertical: "top" },
                 border: thinBorder
             };
-            const noteStyle = { font: { bold: true, color: { rgb: "C00000" } }, alignment: { wrapText: true, vertical: "top" } };
 
             for (let R = 0; R <= infoRange.e.r; ++R) {
                 for (let C = 0; C <= 4; ++C) {
                     const cellRef = XLSX.utils.encode_cell({ r: R, c: C });
                     if (!wsInfo[cellRef]) wsInfo[cellRef] = { t: 's', v: '' };
 
-                    if (R === 2) {
+                    if (R === 0) {
                         wsInfo[cellRef].s = headerStyle;
-                    } else if (R === 0) {
-                        wsInfo[cellRef].s = noteStyle;
-                    } else if (R > 2) {
+                    } else {
                         wsInfo[cellRef].s = fieldDefStyle;
                         if (C === 2 && wsInfo[cellRef].v === "REQUIRED") {
                              wsInfo[cellRef].s = { ...fieldDefStyle, font: { bold: true } };
@@ -6713,15 +6772,19 @@ const App: React.FC = () => {
                                 });
                             }
                         } else if (targetKey === 'ALL_EMPLOYEE_GROUPS_RATES_VALID_FROM') {
-                            const val = String(row[header] || '').trim();
-                            if (val) {
+                            const rawCell = row[header];
+                            const hasVal = rawCell instanceof Date ? !isNaN(rawCell.getTime()) : String(rawCell || '').trim() !== '';
+                            if (hasVal) {
+                                const val = typeof rawCell === 'string' ? cleanCellString(rawCell) : rawCell;
                                 groupOrderForRates.forEach(groupName => {
                                     newRow[`UPDATE - Group Valid From - ${groupName}`] = val;
                                 });
                             }
                         } else if (targetKey === 'ALL_WAGE_SALARY_VALID_FROM') {
-                            const val = String(row[header] || '').trim();
-                            if (val) {
+                            const rawCell = row[header];
+                            const hasVal = rawCell instanceof Date ? !isNaN(rawCell.getTime()) : String(rawCell || '').trim() !== '';
+                            if (hasVal) {
+                                const val = typeof rawCell === 'string' ? cleanCellString(rawCell) : rawCell;
                                 groupOrderForRates.forEach(groupName => {
                                     newRow[`UPDATE - Group Valid From - ${groupName}`] = val;
                                 });
@@ -9266,7 +9329,7 @@ const App: React.FC = () => {
         const customFieldMap = new Map<string, FieldDefinition>(definitions.customFields.map(f => [cleanCellString(f.description).toLowerCase(), f] as [string, FieldDefinition]));
         
         getUpdateColumns.forEach(col => {
-            const headerName = col.replace("UPDATE - ", "").trim().toLowerCase();
+            const headerName = cleanCellString(col.replace("UPDATE - ", "")).toLowerCase();
             if (headerName.includes('birth date') || headerName.includes('start/hired date') || headerName.includes('valid from')) {
                 cols.add(col);
             } else {
@@ -9468,7 +9531,7 @@ const App: React.FC = () => {
 
     const handleCellEdit = (employeeId: number, colKey: string, newValue: string) => {
         if (!rawFileJson) return;
-        const newFileJson = JSON.parse(JSON.stringify(rawFileJson));
+        const newFileJson = cloneRowArray(rawFileJson)!;
         const rowIndex = newFileJson.findIndex((r: any) => parseInt(r["Planday Employee ID"]) === employeeId);
         if (rowIndex > -1) {
             let valToSet = cleanCellString(newValue);

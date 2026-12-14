@@ -12,6 +12,7 @@
   "dependencies": {
     "@fontsource/inter": "^5.2.8",
     "@tailwindcss/vite": "^4.3.0",
+    "jszip": "^3.10.2",
     "lucide-react": "^1.17.0",
     "react": "19.2.1",
     "react-dom": "19.2.1",

@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import * as XLSX from 'xlsx-js-style';
+import JSZip from 'jszip';
 import type { PlandayApiCredentials, DefinitionCollection, EmployeeUpdateReview, UpdateWageRatePayload, UpdateActionResult, FieldDefinition, Employee, DiscrepancyItem, SkippedUnmappedEmployee, SharedSalaryIdGroup, SharedSalaryIdState, SalaryAllocationCostType } from './types';
 import { initializeService, fetchEmployees, fetchAllDefinitions, fetchFieldDefinitions, fetchEmployeeSalaryForDate, createEmployee, updateEmployee, assignContractRule, updateFixedSalary, updateSalaryAllocation, updateWageRate, resetService, revokeToken, fetchPaginatedData, fetchPortalInfo } from './services/plandayService';
 import { MissingPrimaryDepartmentModal, PrimaryDepartmentReviewStep, analyzePrimaryDepartmentsSummary, type PrimaryDepartmentSummary } from './PrimaryDepartmentReview';
@@ -103,6 +104,107 @@ const formatDateToYYYYMMDD = (date: string | Date | undefined | null): string =>
 };
 
 const getTodayYYYYMMDD = () => formatDateToYYYYMMDD(new Date());
+
+const enhanceTemplateXlsx = async (xlsxData: ArrayBuffer): Promise<Blob> => {
+    const zip = await JSZip.loadAsync(xlsxData);
+    const sheetPath = 'xl/worksheets/sheet1.xml';
+    const stylesPath = 'xl/styles.xml';
+    const sheetFile = zip.file(sheetPath);
+    const stylesFile = zip.file(stylesPath);
+
+    if (sheetFile && stylesFile) {
+        let sheetXml = await sheetFile.async('string');
+        let stylesXml = await stylesFile.async('string');
+
+        // 1. Map each 1-based column index to its Row 2 cell style index (s="...")
+        const row2ColToXf = new Map<number, number>();
+        const row2Match = sheetXml.match(/<row\b[^>]*\br="2"[^>]*>([\s\S]*?)<\/row>/);
+        if (row2Match) {
+            const cellRegex = /<c\b[^>]*\br="([A-Z]+)2"[^>]*>/g;
+            let m: RegExpExecArray | null;
+            while ((m = cellRegex.exec(row2Match[1])) !== null) {
+                const colLetters = m[1];
+                const sMatch = m[0].match(/\bs="(\d+)"/);
+                if (sMatch) {
+                    const colNum = XLSX.utils.decode_col(colLetters) + 1;
+                    row2ColToXf.set(colNum, parseInt(sMatch[1], 10));
+                }
+            }
+        }
+
+        // 2. Append normal-font column <xf> entries in <cellXfs> reusing Row 2 fillId & borderId
+        const cellXfsMatch = stylesXml.match(/<cellXfs\b[^>]*>([\s\S]*?)<\/cellXfs>/);
+        const xfToColXf = new Map<number, number>();
+        if (cellXfsMatch) {
+            const existingXfs = cellXfsMatch[1].match(/<xf\b[^>]*?(?:\/>|>[\s\S]*?<\/xf>)/g) || [];
+            const newXfs: string[] = [];
+            let nextXfIndex = existingXfs.length;
+
+            for (const row2XfIdx of new Set(row2ColToXf.values())) {
+                const xfStr = existingXfs[row2XfIdx];
+                if (!xfStr) continue;
+                const fillMatch = xfStr.match(/\bfillId="(\d+)"/);
+                const borderMatch = xfStr.match(/\bborderId="(\d+)"/);
+                const fillId = fillMatch ? fillMatch[1] : '0';
+                const borderId = borderMatch ? borderMatch[1] : '0';
+                const applyFill = fillId !== '0' ? ' applyFill="1"' : '';
+                const applyBorder = borderId !== '0' ? ' applyBorder="1"' : '';
+                newXfs.push(`<xf numFmtId="0" fontId="0" fillId="${fillId}" borderId="${borderId}" xfId="0"${applyFill}${applyBorder}/>`);
+                xfToColXf.set(row2XfIdx, nextXfIndex++);
+            }
+
+            if (newXfs.length > 0) {
+                const totalCount = existingXfs.length + newXfs.length;
+                const updatedCellXfs = `<cellXfs count="${totalCount}">${cellXfsMatch[1]}${newXfs.join('')}</cellXfs>`;
+                stylesXml = stylesXml.replace(/<cellXfs\b[^>]*>[\s\S]*?<\/cellXfs>/, updatedCellXfs);
+            }
+        }
+
+        // 3. Apply style="..." to each <col> in <cols> so column color continues endlessly
+        sheetXml = sheetXml.replace(/<cols>([\s\S]*?)<\/cols>/, (_full, innerCols: string) => {
+            const updatedInner = innerCols.replace(/<col\b([^>]*?)\/>/g, (colTag: string, attrs: string) => {
+                const minMatch = attrs.match(/\bmin="(\d+)"/);
+                if (!minMatch) return colTag;
+                const colNum = parseInt(minMatch[1], 10);
+                const row2XfIdx = row2ColToXf.get(colNum);
+                const colXfIdx = row2XfIdx !== undefined ? xfToColXf.get(row2XfIdx) : undefined;
+                if (colXfIdx === undefined) return colTag;
+                const cleanAttrs = attrs.replace(/\s*\bstyle="\d+"/, '');
+                return `<col${cleanAttrs} style="${colXfIdx}"/>`;
+            });
+            return `<cols>${updatedInner}</cols>`;
+        });
+
+        // 4. Freeze top row (ySplit="1") and first two columns (xSplit="2")
+        const frozenSheetViews = '<sheetViews><sheetView tabSelected="1" workbookViewId="0"><pane xSplit="2" ySplit="1" topLeftCell="C2" activePane="bottomRight" state="frozen"/><selection pane="topRight" activeCell="C1" sqref="C1"/><selection pane="bottomLeft" activeCell="A2" sqref="A2"/><selection pane="bottomRight" activeCell="C2" sqref="C2"/></sheetView></sheetViews>';
+        if (/<sheetViews>[\s\S]*?<\/sheetViews>/.test(sheetXml)) {
+            sheetXml = sheetXml.replace(/<sheetViews>[\s\S]*?<\/sheetViews>/, frozenSheetViews);
+        } else {
+            sheetXml = sheetXml.replace(/<cols>/, `${frozenSheetViews}<cols>`);
+        }
+
+        zip.file(stylesPath, stylesXml);
+        zip.file(sheetPath, sheetXml);
+    }
+
+    return await zip.generateAsync({
+        type: 'blob',
+        mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        compression: 'DEFLATE',
+        compressionOptions: { level: 6 }
+    });
+};
+
+const downloadBlob = (blob: Blob, filename: string) => {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
 
 const CURRENT_TWO_DIGIT_YEAR = parseInt(new Date().getFullYear().toString().slice(-2), 10);
 
@@ -4929,7 +5031,7 @@ const App: React.FC = () => {
     const [totalItems, setTotalItems] = useState(0);
     const [completedCount, setCompletedCount] = useState(0);
     const [isDragging, setIsDragging] = useState(false);
-    const [generatedWorkbook, setGeneratedWorkbook] = useState<XLSX.WorkBook | null>(null);
+    const [generatedTemplateBlob, setGeneratedTemplateBlob] = useState<Blob | null>(null);
     const [portalName, setPortalName] = useState<string | null>(() => {
         try {
             return sessionStorage.getItem('plandayPortalName');
@@ -5783,15 +5885,6 @@ const App: React.FC = () => {
             const dataForSheet = [exampleRow];
             const ws = XLSX.utils.json_to_sheet(dataForSheet, { header: headers });
 
-            // Add Note/Comment to A1
-            if (ws['A1']) {
-                ws['A1'].c = [{
-                    t: "Note: Row 2 is an example row — please overwrite or delete it before uploading your file. Read the Instructions sheet before filling out the template.",
-                    a: "Planday Importer",
-                    hidden: true
-                }];
-            }
-            
             // --- Apply Styling for Main Sheet ---
             const range = XLSX.utils.decode_range(ws['!ref']!);
             const thinBorder = {
@@ -5805,11 +5898,6 @@ const App: React.FC = () => {
                 font: { color: { rgb: "FFFFFF" }, bold: true },
                 border: thinBorder
             };
-            const mandatoryCoreHeaderStyle = {
-                fill: { fgColor: { rgb: "162C34" } },
-                font: { color: { rgb: "FFC046" }, bold: true },
-                border: thinBorder
-            };
             const importHeaderStyle = {
                 fill: { fgColor: { rgb: "2663EB" } }, 
                 font: { color: { rgb: "FFFFFF" }, bold: true },
@@ -5817,11 +5905,6 @@ const App: React.FC = () => {
             };
             const importCellStyle = {
                 fill: { fgColor: { rgb: "DEE6F0" } },
-                font: { italic: true, color: { rgb: "475569" } },
-                border: thinBorder
-            };
-            const coreExampleCellStyle = {
-                fill: { fgColor: { rgb: "F8FAFC" } },
                 font: { italic: true, color: { rgb: "475569" } },
                 border: thinBorder
             };
@@ -5921,17 +6004,13 @@ const App: React.FC = () => {
                     const customStyles = colStyleMap[C];
                     
                     if (R === 0) {
-                        if (C < 2) {
-                            ws[cellRef].s = mandatoryCoreHeaderStyle;
-                        } else if (customStyles) {
+                        if (customStyles) {
                             ws[cellRef].s = customStyles.h;
                         } else {
                             ws[cellRef].s = importHeaderStyle;
                         }
                     } else {
-                        if (C < 2) {
-                            ws[cellRef].s = coreExampleCellStyle;
-                        } else if (customStyles) {
+                        if (customStyles) {
                             ws[cellRef].s = customStyles.b;
                         } else {
                             ws[cellRef].s = importCellStyle;
@@ -5940,7 +6019,6 @@ const App: React.FC = () => {
                 }
             }
 
-            ws['!freeze'] = { xSplit: 2, ySplit: 1 };
             ws['!cols'] = headers.map(h => ({ wch: Math.max(h.length + 5, 16) }));
 
             // --- Instructions Sheet ---
@@ -5976,8 +6054,10 @@ const App: React.FC = () => {
             XLSX.utils.book_append_sheet(wb, ws, "Employee Import");
             XLSX.utils.book_append_sheet(wb, wsInfo, "Instructions"); 
             
-            setGeneratedWorkbook(wb);
-            XLSX.writeFile(wb, getExportFileName("Planday_Employee_Import_Template.xlsx"));
+            const rawBuffer = XLSX.write(wb, { type: "array", bookType: "xlsx" }) as ArrayBuffer;
+            const enhancedBlob = await enhanceTemplateXlsx(rawBuffer);
+            setGeneratedTemplateBlob(enhancedBlob);
+            downloadBlob(enhancedBlob, getExportFileName("Planday_Employee_Import_Template.xlsx"));
             setProgress(100);
 
         } catch (e: any) { setError(e.message); }
@@ -10091,11 +10171,11 @@ const App: React.FC = () => {
                                     <div className="flex flex-col sm:flex-row justify-center gap-4">
                                         <button 
                                             onClick={() => {
-                                                if (generatedWorkbook) {
-                                                    XLSX.writeFile(generatedWorkbook, getExportFileName("Planday_Employee_Import_Template.xlsx"));
+                                                if (generatedTemplateBlob) {
+                                                    downloadBlob(generatedTemplateBlob, getExportFileName("Planday_Employee_Import_Template.xlsx"));
                                                 }
                                             }} 
-                                            disabled={!generatedWorkbook}
+                                            disabled={!generatedTemplateBlob}
                                             className="bg-white text-green-700 border border-green-300 px-6 py-3 rounded-lg font-bold hover:bg-green-50 transition-colors flex items-center justify-center gap-2"
                                         >
                                             <DownloadIcon className="w-5 h-5"/> Download Manually
